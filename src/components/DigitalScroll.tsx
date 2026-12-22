@@ -13,7 +13,6 @@ import {
   buildScrollPdf,
   downloadBytes,
   renderPdfToCanvases,
-  serpentinePages,
   type ScrollPage,
 } from '@/lib/scrollPdf'
 import { blobToCanvas, buildDeimposedScrollPages, type DeimposeMapping } from '@/lib/deimpose'
@@ -34,13 +33,12 @@ import { useI18n } from '@/lib/i18n'
 
 type Status = 'idle' | 'working' | 'ready' | 'error'
 type Mode = 'pdf' | 'images'
-type SheetFormatChoice = 'half-serpentine' | ZineFormatId
+type SheetFormatChoice = ZineFormatId
 
 /** Detection banner as data — worded via the dictionary at render time. */
 type Banner =
   | { kind: 'failed' }
   | { kind: 'unsupported'; rows: number; cols: number }
-  | { kind: 'serp'; rows: number; cols: number; disagree: boolean }
   | {
       kind: 'format'
       format: ZineFormatId
@@ -80,7 +78,6 @@ function rotateCanvasDeg(src: HTMLCanvasElement, deg: number): HTMLCanvasElement
 /** What detection decided for this upload. */
 type Detection =
   | { kind: 'keep' } // detection failed/unsupported — keep the current selection
-  | { kind: 'serpentine' }
   | { kind: 'deimpose'; opts: ZineArrangeOptions }
 
 export default function DigitalScroll() {
@@ -100,14 +97,13 @@ export default function DigitalScroll() {
   const [manualRot, setManualRot] = useState<Record<number, number> | null>(null)
 
   // Sheet format + de-imposition variant options
-  const [sheetFormat, setSheetFormat] = useState<SheetFormatChoice>('half-serpentine')
+  const [sheetFormat, setSheetFormat] = useState<SheetFormatChoice>('half')
   const [dPortrait, setDPortrait] = useState(true)
   const [dDoubleSided, setDDoubleSided] = useState(false)
   const [dSpineSide, setDSpineSide] = useState(true)
   const [dQuarterCopy, setDQuarterCopy] = useState(false)
   const [detectBanner, setDetectBanner] = useState<Banner | null>(null)
   const [formatTouched, setFormatTouched] = useState(false)
-  const [adjustOpen, setAdjustOpen] = useState(false)
   const [uploadInfoOpen, setUploadInfoOpen] = useState(false)
 
   const input = useRef<HTMLInputElement>(null)
@@ -158,7 +154,6 @@ export default function DigitalScroll() {
     const grid = t('common.gridFmt', { rows: b.rows, cols: b.cols })
     if (b.kind === 'unsupported') return t('ds.detectUnsupported', { grid })
     const disagree = b.disagree ? t('ds.disagree') : ''
-    if (b.kind === 'serp') return t('ds.detectSerp', { grid, disagree })
     const label = fmtLabel(b.format, b.label)
     const assumed =
       b.assumed.length > 0
@@ -169,8 +164,7 @@ export default function DigitalScroll() {
     return t('ds.detectFormat', { label, grid, assumed, disagree })
   }
 
-  const arrangeOpts = useMemo<ZineArrangeOptions | null>(() => {
-    if (sheetFormat === 'half-serpentine') return null
+  const arrangeOpts = useMemo<ZineArrangeOptions>(() => {
     return {
       format: sheetFormat,
       doubleSided: sheetFormat === 'half' ? true : dDoubleSided, // half is always duplex
@@ -207,7 +201,6 @@ export default function DigitalScroll() {
     const grid = analyzeSheets(sides)
     if (!grid) {
       setDetectBanner({ kind: 'failed' })
-      setAdjustOpen(true)
       return { kind: 'keep' }
     }
     const { w, h } = sides[0]
@@ -219,15 +212,38 @@ export default function DigitalScroll() {
     const m = matchFormat(grid.rows, grid.cols, w, h, sheets.length)
     if (m.unsupported) {
       setDetectBanner({ kind: 'unsupported', rows: grid.rows, cols: grid.cols })
-      setAdjustOpen(true)
       return { kind: 'keep' }
     }
     const top = m.candidates[0]
-    setAdjustOpen(false) // detection succeeded: manual controls collapse away
+    // A 1x2 landscape sheet was the old serpentine scroll layout; it maps
+    // exactly onto the half format (duplex, portrait cells), so treat it as
+    // that and let the regular de-impose path split it.
     if (top.format === 'half-serpentine') {
-      setSheetFormat('half-serpentine')
-      setDetectBanner({ kind: 'serp', rows: grid.rows, cols: grid.cols, disagree })
-      return { kind: 'serpentine' }
+      setSheetFormat('half')
+      setDPortrait(true)
+      setDDoubleSided(true)
+      setDetectBanner({
+        kind: 'format',
+        format: 'half',
+        label: top.label,
+        rows: grid.rows,
+        cols: grid.cols,
+        assumed: top.assumed,
+        disagree,
+      })
+      return {
+        kind: 'deimpose',
+        opts: {
+          format: 'half',
+          doubleSided: true,
+          zinePortrait: true,
+          spineSide: dSpineSide,
+          quarterCopy: false,
+          flipBackCover: false,
+          sigSheets: 0,
+          paper: 'letter',
+        },
+      }
     }
     setSheetFormat(top.format)
     setDPortrait(top.zinePortrait)
@@ -256,7 +272,7 @@ export default function DigitalScroll() {
     }
   }
 
-  const processPdf = async (buf: ArrayBuffer, opts: ZineArrangeOptions | null, detect: boolean) => {
+  const processPdf = async (buf: ArrayBuffer, opts: ZineArrangeOptions, detect: boolean) => {
     setStatus('working')
     setStatusMsg(t('ds.msgRenderSheets'))
     try {
@@ -271,23 +287,18 @@ export default function DigitalScroll() {
         setStatusMsg(t('ds.msgDetecting'))
         const d = runDetection(sheets)
         if (d.kind === 'deimpose') used = d.opts
-        else if (d.kind === 'serpentine') used = null
       }
       processedOptsRef.current = JSON.stringify(used)
-      setStatusMsg(used ? t('ds.msgSplitCells') : t('ds.msgSplitHalves'))
-      if (used) {
-        const r = buildDeimposedScrollPages(sheets, used)
-        applySheetResult(r.pages, r.mapping)
-      } else {
-        applySheetResult(serpentinePages(sheets), null)
-      }
+      setStatusMsg(t('ds.msgSplitCells'))
+      const r = buildDeimposedScrollPages(sheets, used)
+      applySheetResult(r.pages, r.mapping)
     } catch (e) {
       setStatus('error')
       setStatusMsg(e instanceof Error ? e.message : t('ds.errReadPdf'))
     }
   }
 
-  const processImages = async (images: SourceImage[], opts: ZineArrangeOptions | null, detect: boolean) => {
+  const processImages = async (images: SourceImage[], opts: ZineArrangeOptions, detect: boolean) => {
     let used = opts
     if (detect) {
       setStatus('working')
@@ -296,23 +307,11 @@ export default function DigitalScroll() {
         const probe = await Promise.all(images.slice(0, 2).map((i) => blobToCanvas(i.blob)))
         const d = runDetection(probe)
         if (d.kind === 'deimpose') used = d.opts
-        else if (d.kind === 'serpentine') used = null
       } catch {
         // Detection is best-effort; fall through with the current selection.
       }
     }
     processedOptsRef.current = JSON.stringify(used)
-    if (!used) {
-      // Serpentine half format: each image is already one zine page.
-      setSheetPages([])
-      setMapping(null)
-      setManualOrder(null)
-      setManualRot(null)
-      setCurrent(0)
-      setStatus('ready')
-      setStatusMsg('')
-      return
-    }
     // De-impose formats: each image is one sheet side.
     setStatus('working')
     setStatusMsg(t('ds.msgSplitImages'))
@@ -336,7 +335,6 @@ export default function DigitalScroll() {
     setMode(null)
     setDetectBanner(null)
     setFormatTouched(false)
-    setAdjustOpen(false)
     processedOptsRef.current = ''
     pdfBufferRef.current = null
     rawImagesRef.current = null
@@ -456,7 +454,7 @@ export default function DigitalScroll() {
               sizeToImage: rot === 90 || rot === 270 ? true : p.sizeToImage,
             }
           })
-        bytes = await buildScrollPdf(pages, sheetFormat !== 'half-serpentine')
+        bytes = await buildScrollPdf(pages, true)
       } else {
         // Image-set mode: order + rotate the source images.
         const ord = manualOrder ?? imgPages.map((_, i) => i)
@@ -563,16 +561,12 @@ export default function DigitalScroll() {
             onValueChange={(v) => {
               setSheetFormat(v as SheetFormatChoice)
               setFormatTouched(true) // manual override always wins over detection
-              if (v !== 'half-serpentine') setAdjustOpen(true) // they picked a grid format — show its controls
             }}
           >
             <SelectTrigger className="mt-3 rounded-none font-mono text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="half-serpentine" className="font-mono text-xs">
-                {t('ds.fmtScroll')}
-              </SelectItem>
               {Object.entries(FORMAT_INFO).map(([id, info]) => (
                 <SelectItem key={id} value={id} className="font-mono text-xs">
                   {fmtLabel(id, info.label)}
@@ -580,9 +574,7 @@ export default function DigitalScroll() {
               ))}
             </SelectContent>
           </Select>
-          <p className="mt-2 text-[11px] text-neutral-500">
-            {sheetFormat === 'half-serpentine' ? t('ds.fmtHelpScroll') : t('ds.fmtHelpGrid')}
-          </p>
+          <p className="mt-2 text-[11px] text-neutral-500">{t('ds.fmtHelpGrid')}</p>
           {detectBanner && (
             <p className="mt-2 border-s-2 border-red-600 bg-neutral-100 p-2 font-mono text-[11px] leading-snug">
               {bannerText(detectBanner)}
@@ -592,23 +584,21 @@ export default function DigitalScroll() {
 
         {status === 'ready' && viewPages.length > 0 && (
           <section>
-            <button
-              className="font-mono text-[11px] uppercase tracking-wide text-red-600 underline"
-              onClick={() => setAdjustOpen((v) => !v)}
-            >
-              {adjustOpen ? t('ds.adjustHide') : t('ds.adjustShow')}
-              {modified && (
-                <span className="ms-2 bg-red-600 px-1.5 py-0.5 font-mono text-[10px] uppercase text-white no-underline">
-                  {t('ds.modifiedBadge')}
-                </span>
-              )}
-            </button>
-            {adjustOpen && (
-              <div className="mt-3 space-y-4 border border-neutral-300 p-3">
-                <div>
-                  <div className="flex items-center justify-between">
-                    <Label className="font-mono text-xs uppercase tracking-wide">{t('ds.pageOrder')}</Label>
+            <h2 className="font-mono text-sm font-bold uppercase tracking-widest">
+              {t(mode === 'images' ? 'ds.pageOrderTitle' : 'ds.readingTitle')}
+            </h2>
+            <div className="mt-3 space-y-4 border border-neutral-300 p-3">
+              <div>
+                <div className="flex items-center justify-between">
+                  <Label className="font-mono text-xs uppercase tracking-wide">
+                    {t('ds.pageOrder')}
                     {modified && (
+                      <span className="ms-2 bg-red-600 px-1.5 py-0.5 font-mono text-[10px] uppercase text-white">
+                        {t('ds.modifiedBadge')}
+                      </span>
+                    )}
+                  </Label>
+                  {modified && (
                       <button
                         className="font-mono text-[11px] uppercase tracking-wide text-red-600 underline"
                         onClick={resetManual}
@@ -697,10 +687,9 @@ export default function DigitalScroll() {
                   )}
                 </div>
 
-                {sheetFormat !== 'half-serpentine' && (
-                  <div className="space-y-4 border-t border-neutral-200 pt-3">
-                    <div>
-                      <Label className="font-mono text-xs uppercase tracking-wide">{t('common.orientation')}</Label>
+                <div className="space-y-4 border-t border-neutral-200 pt-3">
+                  <div>
+                    <Label className="font-mono text-xs uppercase tracking-wide">{t('common.orientation')}</Label>
                       <RadioGroup
                         value={dPortrait ? 'portrait' : 'landscape'}
                         onValueChange={(v) => setDPortrait(v === 'portrait')}
@@ -777,49 +766,26 @@ export default function DigitalScroll() {
                     <p className="text-[10px] leading-relaxed text-neutral-500">
                       {t('ds.variantWarn')}
                     </p>
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
-        )}
-
-        {status === 'ready' && mode === 'pdf' && !mapping && (
-          <section>
-            <h2 className="font-mono text-sm font-bold uppercase tracking-widest">{t('ds.readingTitle')}</h2>
-            <p className="mt-3 border border-neutral-300 p-2 font-mono text-[11px] leading-relaxed">
-              {t('ds.roSerp', {
-                sheets: t(sheetPages.length / 2 === 1 ? 'mz.planSheetOne' : 'mz.planSheetOther', {
-                  count: sheetPages.length / 2,
-                }),
-                pages: viewPages.map((p) => p.label).join(' '),
-              })}
-            </p>
-          </section>
-        )}
-        {status === 'ready' && mapping && (
-          <section>
-            <h2 className="font-mono text-sm font-bold uppercase tracking-widest">{t('ds.readingTitle')}</h2>
-            <p className="mt-3 border border-neutral-300 p-2 font-mono text-[11px] leading-relaxed">
-              {t('ds.roGrid', {
-                sides: t(mapping.numSides === 1 ? 'ds.sidesOne' : 'ds.sidesOther', { count: mapping.numSides }),
-                grid: t('common.gridFmt', { rows: mapping.gridRows, cols: mapping.gridCols }),
-                pages: t(sheetPages.length === 1 ? 'ds.pagesOne' : 'ds.pagesOther', { count: sheetPages.length }),
-                first: viewPages[0]?.label,
-                last: viewPages[viewPages.length - 1]?.label,
-              })}
-            </p>
-          </section>
-        )}
-        {status === 'ready' && mode === 'images' && !mapping && (
-          <section>
-            <h2 className="font-mono text-sm font-bold uppercase tracking-widest">{t('ds.pageOrderTitle')}</h2>
-            <p className="mt-3 border border-neutral-300 p-2 font-mono text-[11px] leading-relaxed">
-              {t('ds.roImages', {
-                imgs: t(imgPages.length === 1 ? 'ds.imagesOne' : 'ds.imagesOther', { count: imgPages.length }),
-                count: imgPages.length,
-              })}
-            </p>
+                </div>
+            </div>
+            {mode === 'images' ? (
+              <p className="mt-3 border border-neutral-300 p-2 font-mono text-[11px] leading-relaxed">
+                {t('ds.roImages', {
+                  imgs: t(imgPages.length === 1 ? 'ds.imagesOne' : 'ds.imagesOther', { count: imgPages.length }),
+                  count: imgPages.length,
+                })}
+              </p>
+            ) : mapping ? (
+              <p className="mt-3 border border-neutral-300 p-2 font-mono text-[11px] leading-relaxed">
+                {t('ds.roGrid', {
+                  sides: t(mapping.numSides === 1 ? 'ds.sidesOne' : 'ds.sidesOther', { count: mapping.numSides }),
+                  grid: t('common.gridFmt', { rows: mapping.gridRows, cols: mapping.gridCols }),
+                  pages: t(sheetPages.length === 1 ? 'ds.pagesOne' : 'ds.pagesOther', { count: sheetPages.length }),
+                  first: viewPages[0]?.label,
+                  last: viewPages[viewPages.length - 1]?.label,
+                })}
+              </p>
+            ) : null}
           </section>
         )}
         {status === 'ready' && (

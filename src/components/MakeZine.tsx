@@ -565,6 +565,62 @@ export default function MakeZine() {
               </div>
             </RadioGroup>
           </div>
+          <div className="mt-3">
+            <Label className="font-mono text-xs uppercase tracking-wide">{t('mz.advPaper')}</Label>
+            <Select value={paper} onValueChange={(v) => setPaper(v as PaperId)}>
+              <SelectTrigger className="mt-1 rounded-none font-mono text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent className="rounded-none">
+                {(Object.keys(PAPERS) as PaperId[]).map((p) => (
+                  <SelectItem key={p} value={p} className="font-mono text-xs">
+                    {PAPERS[p].label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          {!isHalf && (
+            <div className="mt-3">
+              <Label className="font-mono text-xs uppercase tracking-wide">{t('mz.printOn')}</Label>
+              <RadioGroup
+                value={doubleSided ? 'both' : 'one'}
+                onValueChange={(v) => setDoubleSided(v === 'both')}
+                className="mt-1 flex gap-4"
+              >
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="one" id="dx-1" />
+                  <Label htmlFor="dx-1" className="font-mono text-xs uppercase">{t('common.oneSide')}</Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="both" id="dx-2" />
+                  <Label htmlFor="dx-2" className="font-mono text-xs uppercase">{t('common.bothSides')}</Label>
+                </div>
+              </RadioGroup>
+            </div>
+          )}
+          {!isHalf && (
+            <div className="mt-3">
+              <Label className="font-mono text-xs uppercase tracking-wide">{t('common.foldAlong')}</Label>
+              <RadioGroup
+                value={spineSide ? 'side' : 'top'}
+                onValueChange={(v) => setSpineSide(v === 'side')}
+                className="mt-1 flex gap-4"
+              >
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="side" id="sp-s" />
+                  <Label htmlFor="sp-s" className="font-mono text-xs uppercase">{t('common.longSide')}</Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="top" id="sp-t" />
+                  <Label htmlFor="sp-t" className="font-mono text-xs uppercase">{t('common.shortSide')}</Label>
+                </div>
+              </RadioGroup>
+              <p className="mt-1 text-[10px] text-neutral-500">
+                {t('mz.foldHelp')}
+              </p>
+            </div>
+          )}
           {isHalf && (
             <p className="mt-2 border border-neutral-300 p-2 font-mono text-[11px] leading-relaxed text-neutral-600">
               {t('mz.halfNote')}
@@ -653,65 +709,6 @@ export default function MakeZine() {
                   </SelectContent>
                 </Select>
               </div>
-
-              <div>
-                <Label className="font-mono text-xs uppercase tracking-wide">{t('mz.advPaper')}</Label>
-                <Select value={paper} onValueChange={(v) => setPaper(v as PaperId)}>
-                  <SelectTrigger className="mt-1 rounded-none font-mono text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent className="rounded-none">
-                    {(Object.keys(PAPERS) as PaperId[]).map((p) => (
-                      <SelectItem key={p} value={p} className="font-mono text-xs">
-                        {PAPERS[p].label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {!isHalf && (
-                <div>
-                  <Label className="font-mono text-xs uppercase tracking-wide">{t('mz.printOn')}</Label>
-                  <RadioGroup
-                    value={doubleSided ? 'both' : 'one'}
-                    onValueChange={(v) => setDoubleSided(v === 'both')}
-                    className="mt-1 flex gap-4"
-                  >
-                    <div className="flex items-center gap-2">
-                      <RadioGroupItem value="one" id="dx-1" />
-                      <Label htmlFor="dx-1" className="font-mono text-xs uppercase">{t('common.oneSide')}</Label>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <RadioGroupItem value="both" id="dx-2" />
-                      <Label htmlFor="dx-2" className="font-mono text-xs uppercase">{t('common.bothSides')}</Label>
-                    </div>
-                  </RadioGroup>
-                </div>
-              )}
-
-              {!isHalf && (
-                <div>
-                  <Label className="font-mono text-xs uppercase tracking-wide">{t('common.foldAlong')}</Label>
-                  <RadioGroup
-                    value={spineSide ? 'side' : 'top'}
-                    onValueChange={(v) => setSpineSide(v === 'side')}
-                    className="mt-1 flex gap-4"
-                  >
-                    <div className="flex items-center gap-2">
-                      <RadioGroupItem value="side" id="sp-s" />
-                      <Label htmlFor="sp-s" className="font-mono text-xs uppercase">{t('common.longSide')}</Label>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <RadioGroupItem value="top" id="sp-t" />
-                      <Label htmlFor="sp-t" className="font-mono text-xs uppercase">{t('common.shortSide')}</Label>
-                    </div>
-                  </RadioGroup>
-                  <p className="mt-1 text-[10px] text-neutral-500">
-                    {t('mz.foldHelp')}
-                  </p>
-                </div>
-              )}
 
               {!spineSide && (
                 <div className="flex items-center justify-between">
