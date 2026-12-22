@@ -1,15 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import JSZip from 'jszip'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Switch } from '@/components/ui/switch'
+import { Slider } from '@/components/ui/slider'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { ChevronLeft, ChevronRight, Download, FileUp, RotateCw } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Crop, Download, FileUp, RotateCw } from 'lucide-react'
 import { nudgeTarget } from '@/lib/reorder'
 import { usePointerReorder } from '@/lib/usePointerReorder'
 import {
-  buildImageScrollPdf,
   buildScrollPdf,
   downloadBytes,
   renderPdfToCanvases,
@@ -27,7 +28,7 @@ import {
   rotationFor,
 } from '@/lib/manualArrange'
 import { expandFiles, fromDrop, type SourceImage } from '@/lib/intake'
-import { defaultFromCarousel, defaultFromPdf, withSuffix } from '@/lib/naming'
+import { defaultFromCarousel, defaultFromPdf, sanitizeName, withSuffix } from '@/lib/naming'
 import { FORMAT_INFO, type ZineArrangeOptions, type ZineFormatId } from '@/lib/zineArranger'
 import { useI18n } from '@/lib/i18n'
 
@@ -75,6 +76,45 @@ function rotateCanvasDeg(src: HTMLCanvasElement, deg: number): HTMLCanvasElement
   return c
 }
 
+/** Crop rectangle as fractions (0..1) of the unrotated page canvas. */
+interface CropRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/** Cut a canvas down to a fractional crop rectangle. */
+function cropCanvas(src: HTMLCanvasElement, r: CropRect): HTMLCanvasElement {
+  const sx = Math.round(r.x * src.width)
+  const sy = Math.round(r.y * src.height)
+  const sw = Math.max(1, Math.round(r.w * src.width))
+  const sh = Math.max(1, Math.round(r.h * src.height))
+  const c = document.createElement('canvas')
+  c.width = sw
+  c.height = sh
+  c.getContext('2d')!.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh)
+  return c
+}
+
+/** CSS clip-path showing only the cropped region of a page preview. */
+function cropClipPath(r: CropRect): string {
+  return `inset(${r.y * 100}% ${(1 - r.x - r.w) * 100}% ${(1 - r.y - r.h) * 100}% ${r.x * 100}%)`
+}
+
+/** Frame a canvas with a solid-color border of `width` px on every side. */
+function withBorder(src: HTMLCanvasElement, color: string, width: number): HTMLCanvasElement {
+  if (width <= 0) return src
+  const c = document.createElement('canvas')
+  c.width = src.width + width * 2
+  c.height = src.height + width * 2
+  const ctx = c.getContext('2d')!
+  ctx.fillStyle = color
+  ctx.fillRect(0, 0, c.width, c.height)
+  ctx.drawImage(src, width, width)
+  return c
+}
+
 /** What detection decided for this upload. */
 type Detection =
   | { kind: 'keep' } // detection failed/unsupported — keep the current selection
@@ -95,9 +135,11 @@ export default function DigitalScroll() {
   // Manual arrange overrides (null = detected order/rotation)
   const [manualOrder, setManualOrder] = useState<number[] | null>(null)
   const [manualRot, setManualRot] = useState<Record<number, number> | null>(null)
+  /** Per-page crop (keyed by base-page index, fractions of the unrotated page). */
+  const [manualCrop, setManualCrop] = useState<Record<number, CropRect> | null>(null)
 
   // Sheet format + de-imposition variant options
-  const [sheetFormat, setSheetFormat] = useState<SheetFormatChoice>('half')
+  const [sheetFormat, setSheetFormat] = useState<SheetFormatChoice>('quarter')
   const [dPortrait, setDPortrait] = useState(true)
   const [dDoubleSided, setDDoubleSided] = useState(false)
   const [dSpineSide, setDSpineSide] = useState(true)
@@ -106,6 +148,16 @@ export default function DigitalScroll() {
   const [formatTouched, setFormatTouched] = useState(false)
   const [uploadInfoOpen, setUploadInfoOpen] = useState(false)
 
+  // Output options
+  const [outFmt, setOutFmt] = useState<'pdf' | 'png' | 'jpeg'>('pdf')
+  const [borderOn, setBorderOn] = useState(false)
+  const [borderColor, setBorderColor] = useState('#000000')
+  const [borderWidth, setBorderWidth] = useState(24)
+
+  // Crop editor (flip-through pane)
+  const [cropMode, setCropMode] = useState(false)
+  const [draftCrop, setDraftCrop] = useState<CropRect | null>(null)
+
   const input = useRef<HTMLInputElement>(null)
   const pdfBufferRef = useRef<ArrayBuffer | null>(null)
   const rawImagesRef = useRef<SourceImage[] | null>(null)
@@ -113,6 +165,9 @@ export default function DigitalScroll() {
   const processedOptsRef = useRef<string>('')
   /** Arrange-grid drag source position. */
   const dragPos = useRef<number | null>(null)
+  /** Crop editor: container box + active drag anchor (fractions). */
+  const cropBoxRef = useRef<HTMLDivElement>(null)
+  const cropDragStart = useRef<{ x: number; y: number } | null>(null)
 
   /** Base pages in computed order: sheet cells (pdf or grid images) or intake images. */
   const basePages = useMemo(
@@ -136,7 +191,18 @@ export default function DigitalScroll() {
       }))
   }, [basePages, manualOrder, manualRot])
 
-  const modified = isModified(manualOrder, manualRot)
+  const modified =
+    isModified(manualOrder, manualRot) || Object.keys(manualCrop ?? {}).length > 0
+
+  /** Page shown in the flip-through preview + its crop, if any. */
+  const curPage = viewPages.length > 0 ? viewPages[Math.min(current, viewPages.length - 1)] : null
+  const curCrop = curPage ? (manualCrop?.[curPage.src] ?? null) : null
+
+  /** Download name for the chosen output type (pdf or zip of page images). */
+  const outFileName =
+    outFmt === 'pdf'
+      ? withSuffix(outName, 'digital')
+      : withSuffix(outName, 'digital').replace(/\.pdf$/, '.zip')
 
   /** Translated label for the three named formats; micro sizes stay numeric/raw. */
   const fmtLabel = (id: string, fallback: string): string =>
@@ -182,6 +248,8 @@ export default function DigitalScroll() {
     setMapping(map)
     setManualOrder(null) // recompute discards manual arrange edits (ask-less reset)
     setManualRot(null)
+    setManualCrop(null)
+    setCropMode(false)
     setCurrent(0)
     setStatus('ready')
     setStatusMsg('')
@@ -331,6 +399,8 @@ export default function DigitalScroll() {
     setMapping(null)
     setManualOrder(null)
     setManualRot(null)
+    setManualCrop(null)
+    setCropMode(false)
     setCurrent(0)
     setMode(null)
     setDetectBanner(null)
@@ -429,60 +499,131 @@ export default function DigitalScroll() {
   const resetManual = () => {
     setManualOrder(null)
     setManualRot(null)
+    setManualCrop(null)
+  }
+
+  /* ── Crop editor (flip-through pane) ─────────────────────────── */
+
+  /** Pointer position as fractions of the crop editor box. */
+  const cropFrac = (e: ReactPointerEvent<HTMLDivElement>): { x: number; y: number } => {
+    const b = cropBoxRef.current!.getBoundingClientRect()
+    return {
+      x: Math.min(1, Math.max(0, (e.clientX - b.left) / b.width)),
+      y: Math.min(1, Math.max(0, (e.clientY - b.top) / b.height)),
+    }
+  }
+
+  const cropPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const p = cropFrac(e)
+    cropDragStart.current = p
+    setDraftCrop({ x: p.x, y: p.y, w: 0, h: 0 })
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+
+  const cropPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const s = cropDragStart.current
+    if (!s) return
+    const p = cropFrac(e)
+    setDraftCrop({
+      x: Math.min(s.x, p.x),
+      y: Math.min(s.y, p.y),
+      w: Math.abs(p.x - s.x),
+      h: Math.abs(p.y - s.y),
+    })
+  }
+
+  const cropPointerUp = () => {
+    cropDragStart.current = null
+    // Discard accidental taps (near-zero rectangles).
+    setDraftCrop((d) => (d && (d.w < 0.02 || d.h < 0.02) ? null : d))
+  }
+
+  /** Save the draft crop for the page currently shown in the preview. */
+  const applyCrop = () => {
+    const src = viewPages[current]?.src
+    if (src == null || !draftCrop || draftCrop.w < 0.02 || draftCrop.h < 0.02) return
+    setManualCrop((prev) => ({ ...(prev ?? {}), [src]: draftCrop }))
+    setCropMode(false)
+  }
+
+  /** Remove the crop from the page currently shown in the preview. */
+  const clearCrop = () => {
+    const src = viewPages[current]?.src
+    if (src == null) return
+    setManualCrop((prev) => {
+      const next = { ...(prev ?? {}) }
+      delete next[src]
+      return next
+    })
+    setDraftCrop(null)
+  }
+
+  /* ── Download ────────────────────────────────────────────────── */
+
+  /**
+   * Final per-page canvases in viewing order with every manual edit applied:
+   * crop (pre-rotation), then rotation, then the optional border frame.
+   */
+  const buildFinalCanvases = async (): Promise<{ canvas: HTMLCanvasElement; label: string }[]> => {
+    const finish = (base: HTMLCanvasElement, src: number): HTMLCanvasElement => {
+      const cr = manualCrop?.[src]
+      let c = cr ? cropCanvas(base, cr) : base
+      const rot = rotationFor(manualRot, src)
+      if (rot !== 0) c = rotateCanvasDeg(c, rot)
+      if (borderOn) c = withBorder(c, borderColor, borderWidth)
+      return c
+    }
+    if (sheetPages.length > 0) {
+      const ord = manualOrder ?? sheetPages.map((_, i) => i)
+      return ord
+        .filter((src) => src >= 0 && src < sheetPages.length)
+        .map((src) => ({ canvas: finish(sheetPages[src].canvas, src), label: sheetPages[src].label }))
+    }
+    const ord = manualOrder ?? imgPages.map((_, i) => i)
+    return Promise.all(
+      ord
+        .filter((src) => src >= 0 && src < imgPages.length)
+        .map(async (src) => ({
+          canvas: finish(await blobToCanvas(imgPages[src].blob), src),
+          label: imgPages[src].name,
+        })),
+    )
   }
 
   const download = async () => {
-    setStatusMsg(t('ds.msgBuilding'))
+    setStatusMsg(t(outFmt === 'pdf' ? 'ds.msgBuilding' : 'ds.msgBuildingZip'))
     try {
-      let bytes: Uint8Array
-      if (sheetPages.length > 0) {
-        // PDF/grid modes: order + rotate the computed page canvases.
-        const ord = manualOrder ?? sheetPages.map((_, i) => i)
-        const pages = ord
-          .filter((src) => src >= 0 && src < sheetPages.length)
-          .map((src, idx) => {
-            const p = sheetPages[src]
-            const rot = rotationFor(manualRot, src)
-            if (rot === 0) return { ...p, index: idx + 1 }
-            const canvas = rotateCanvasDeg(p.canvas, rot)
-            return {
-              ...p,
-              index: idx + 1,
-              canvas,
-              dataUrl: canvas.toDataURL('image/jpeg', 0.85),
-              // 90/270 swaps the page axes — size the PDF page to the canvas.
-              sizeToImage: rot === 90 || rot === 270 ? true : p.sizeToImage,
-            }
-          })
-        bytes = await buildScrollPdf(pages, true)
+      const finals = await buildFinalCanvases()
+      if (outFmt === 'pdf') {
+        // Every page sized to its own canvas — mixed aspects just work.
+        const pages: ScrollPage[] = finals.map((f, idx) => ({
+          index: idx + 1,
+          label: f.label,
+          canvas: f.canvas,
+          dataUrl: '',
+          sizeToImage: true,
+        }))
+        const bytes = await buildScrollPdf(pages, true)
+        downloadBytes(bytes, outFileName)
       } else {
-        // Image-set mode: order + rotate the source images.
-        const ord = manualOrder ?? imgPages.map((_, i) => i)
-        const items = await Promise.all(
-          ord
-            .filter((src) => src >= 0 && src < imgPages.length)
-            .map(async (src) => {
-              const i = imgPages[src]
-              const rot = rotationFor(manualRot, src)
-              if (rot === 0) return { blob: i.blob, width: i.width, height: i.height, name: i.name }
-              const c = rotateCanvasDeg(await blobToCanvas(i.blob), rot)
-              const blob = await new Promise<Blob | null>((res) => c.toBlob(res, 'image/jpeg', 0.92))
-              if (!blob) throw new Error('Could not rotate a page image')
-              return { blob, width: c.width, height: c.height, name: i.name }
-            }),
-        )
-        bytes = await buildImageScrollPdf(items)
+        // PNG/JPEG: browsers can't save folders, so bundle the pages in a zip.
+        const mime = outFmt === 'png' ? 'image/png' : 'image/jpeg'
+        const ext = outFmt === 'png' ? 'png' : 'jpg'
+        const base = sanitizeName(outName) || 'zine'
+        const zip = new JSZip()
+        for (let i = 0; i < finals.length; i++) {
+          const blob = await new Promise<Blob | null>((res) =>
+            finals[i].canvas.toBlob(res, mime, 0.92),
+          )
+          if (!blob) throw new Error(t('ds.errBuildFailed'))
+          zip.file(`${base}_p${String(i + 1).padStart(2, '0')}.${ext}`, blob)
+        }
+        const bytes = await zip.generateAsync({ type: 'uint8array' })
+        downloadBytes(bytes, outFileName, 'application/zip')
       }
-      downloadBytes(bytes, withSuffix(outName, 'digital'))
       setStatusMsg('')
     } catch (e) {
-      setStatusMsg(
-        e instanceof Error
-          ? e.message === 'Could not rotate a page image'
-            ? t('ds.errRotate')
-            : e.message
-          : t('ds.errBuildFailed'),
-      )
+      setStatusMsg(e instanceof Error ? e.message : t('ds.errBuildFailed'))
     }
   }
 
@@ -792,6 +933,73 @@ export default function DigitalScroll() {
           <section>
             <h2 className="mb-3 font-mono text-sm font-bold uppercase tracking-widest">{t('ds.outputTitle')}</h2>
             <div className="mb-3 max-w-xs">
+              <Label className="font-mono text-xs uppercase tracking-wide">{t('ds.fileType')}</Label>
+              <RadioGroup
+                value={outFmt}
+                onValueChange={(v) => setOutFmt(v as 'pdf' | 'png' | 'jpeg')}
+                className="mt-1 flex flex-wrap gap-x-4 gap-y-2"
+              >
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="pdf" id="ft-pdf" />
+                  <Label htmlFor="ft-pdf" className="font-mono text-xs font-normal">
+                    {t('ds.outPdf')}
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="png" id="ft-png" />
+                  <Label htmlFor="ft-png" className="font-mono text-xs font-normal">
+                    {t('ds.outPng')}
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="jpeg" id="ft-jpg" />
+                  <Label htmlFor="ft-jpg" className="font-mono text-xs font-normal">
+                    {t('ds.outJpeg')}
+                  </Label>
+                </div>
+              </RadioGroup>
+            </div>
+            <div className="mb-3 max-w-xs">
+              <div className="flex items-center justify-between">
+                <Label htmlFor="ds-border" className="font-mono text-xs uppercase tracking-wide">
+                  {t('ds.border')}
+                </Label>
+                <Switch id="ds-border" checked={borderOn} onCheckedChange={setBorderOn} />
+              </div>
+              {borderOn && (
+                <div className="mt-2 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Label htmlFor="ds-border-color" className="font-mono text-[11px] uppercase tracking-wide">
+                      {t('ds.borderColor')}
+                    </Label>
+                    <input
+                      id="ds-border-color"
+                      type="color"
+                      value={borderColor}
+                      onChange={(e) => setBorderColor(e.target.value)}
+                      className="h-7 w-10 cursor-pointer border border-neutral-300 bg-white p-0.5"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <Label className="font-mono text-[11px] uppercase tracking-wide">
+                        {t('ds.borderWidth')}
+                      </Label>
+                      <span className="font-mono text-xs">{borderWidth}px</span>
+                    </div>
+                    <Slider
+                      className="mt-1"
+                      min={4}
+                      max={80}
+                      step={2}
+                      value={[borderWidth]}
+                      onValueChange={([v]) => setBorderWidth(v)}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="mb-3 max-w-xs">
               <Label htmlFor="outname-digital" className="font-mono text-xs uppercase tracking-wide">
                 {t('common.fileName')}
               </Label>
@@ -807,7 +1015,7 @@ export default function DigitalScroll() {
                 spellCheck={false}
               />
               <p className="mt-1 font-mono text-[10px] text-neutral-500" dir="ltr">
-                {t('common.willDownload', { name: withSuffix(outName, 'digital') })}
+                {t('common.willDownload', { name: outFileName })}
               </p>
             </div>
             <Button
@@ -827,45 +1035,128 @@ export default function DigitalScroll() {
       <div>
         <h2 className="font-mono text-sm font-bold uppercase tracking-widest">{t('ds.flipTitle')}</h2>
         <div className="mt-3 border border-neutral-300 bg-neutral-900 p-4">
-          {status === 'ready' && viewPages.length > 0 ? (
-            <div className="flex flex-col items-center">
-              <img
-                src={viewPages[current].dataUrl}
-                alt={t('common.pageN', { n: viewPages[current].index })}
-                style={
-                  viewPages[current].rot ? { transform: `rotate(${viewPages[current].rot}deg)` } : undefined
-                }
-                className={
-                  viewPages[current].rot === 90 || viewPages[current].rot === 270
-                    ? 'max-h-[40vh] max-w-[70vh] border border-neutral-700 shadow-lg'
-                    : 'max-h-[70vh] max-w-full border border-neutral-700 shadow-lg'
-                }
-              />
-              <div className="mt-4 flex items-center gap-4">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="rounded-none border-neutral-500 bg-transparent font-mono text-xs text-white hover:bg-neutral-800 hover:text-white"
-                  disabled={current === 0}
-                  onClick={() => setCurrent((c) => Math.max(0, c - 1))}
+          {status === 'ready' && viewPages.length > 0 && curPage ? (
+            cropMode ? (
+              <div className="flex flex-col items-center">
+                <p className="mb-2 max-w-md text-center font-mono text-[11px] text-neutral-300">
+                  {t('ds.cropHint')}
+                </p>
+                <div
+                  ref={cropBoxRef}
+                  className="relative touch-none select-none"
+                  onPointerDown={cropPointerDown}
+                  onPointerMove={cropPointerMove}
+                  onPointerUp={cropPointerUp}
                 >
-                  <ChevronLeft className="me-1 h-4 w-4 rtl:-scale-x-100" /> {t('ds.prev')}
-                </Button>
-                <span className="max-w-48 truncate font-mono text-xs text-neutral-300" title={viewPages[current].label} dir="ltr">
-                  {viewPages[current].index} / {viewPages.length}
-                  <span className="ms-2 text-red-500" dir="auto">{viewPages[current].label}</span>
-                </span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="rounded-none border-neutral-500 bg-transparent font-mono text-xs text-white hover:bg-neutral-800 hover:text-white"
-                  disabled={current === viewPages.length - 1}
-                  onClick={() => setCurrent((c) => Math.min(viewPages.length - 1, c + 1))}
-                >
-                  {t('ds.next')} <ChevronRight className="ms-1 h-4 w-4 rtl:-scale-x-100" />
-                </Button>
+                  <img
+                    src={basePages[curPage.src]?.dataUrl}
+                    alt={t('common.pageN', { n: curPage.index })}
+                    draggable={false}
+                    className="block max-h-[55vh] max-w-full border border-neutral-700"
+                  />
+                  {draftCrop && (
+                    <div
+                      className="absolute border-2 border-red-500"
+                      style={{
+                        left: `${draftCrop.x * 100}%`,
+                        top: `${draftCrop.y * 100}%`,
+                        width: `${draftCrop.w * 100}%`,
+                        height: `${draftCrop.h * 100}%`,
+                        boxShadow: '0 0 0 9999px rgba(0,0,0,0.6)',
+                      }}
+                    />
+                  )}
+                </div>
+                <div className="mt-3 flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    className="rounded-none bg-red-600 font-mono text-xs uppercase text-white hover:bg-black"
+                    onClick={applyCrop}
+                    disabled={!draftCrop}
+                  >
+                    {t('ds.cropApply')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-none border-neutral-500 bg-transparent font-mono text-xs uppercase text-white hover:bg-neutral-800 hover:text-white"
+                    onClick={clearCrop}
+                    disabled={!draftCrop && !curCrop}
+                  >
+                    {t('ds.cropClear')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-none border-neutral-500 bg-transparent font-mono text-xs uppercase text-white hover:bg-neutral-800 hover:text-white"
+                    onClick={() => setCropMode(false)}
+                  >
+                    {t('ds.cropDone')}
+                  </Button>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="flex flex-col items-center">
+                <img
+                  src={curPage.dataUrl}
+                  alt={t('common.pageN', { n: curPage.index })}
+                  style={{
+                    ...(curPage.rot ? { transform: `rotate(${curPage.rot}deg)` } : {}),
+                    ...(curCrop ? { clipPath: cropClipPath(curCrop) } : {}),
+                    ...(borderOn
+                      ? { border: `${Math.max(2, Math.round(borderWidth / 4))}px solid ${borderColor}` }
+                      : {}),
+                  }}
+                  className={
+                    curPage.rot === 90 || curPage.rot === 270
+                      ? 'max-h-[40vh] max-w-[70vh] border border-neutral-700 shadow-lg'
+                      : 'max-h-[70vh] max-w-full border border-neutral-700 shadow-lg'
+                  }
+                />
+                <div className="mt-4 flex items-center gap-4">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-none border-neutral-500 bg-transparent font-mono text-xs text-white hover:bg-neutral-800 hover:text-white"
+                    disabled={current === 0}
+                    onClick={() => setCurrent((c) => Math.max(0, c - 1))}
+                  >
+                    <ChevronLeft className="me-1 h-4 w-4 rtl:-scale-x-100" /> {t('ds.prev')}
+                  </Button>
+                  <span className="max-w-48 truncate font-mono text-xs text-neutral-300" title={curPage.label} dir="ltr">
+                    {curPage.index} / {viewPages.length}
+                    <span className="ms-2 text-red-500" dir="auto">{curPage.label}</span>
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-none border-neutral-500 bg-transparent font-mono text-xs text-white hover:bg-neutral-800 hover:text-white"
+                    disabled={current === viewPages.length - 1}
+                    onClick={() => setCurrent((c) => Math.min(viewPages.length - 1, c + 1))}
+                  >
+                    {t('ds.next')} <ChevronRight className="ms-1 h-4 w-4 rtl:-scale-x-100" />
+                  </Button>
+                </div>
+                <div className="mt-3 flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-none border-neutral-500 bg-transparent font-mono text-xs uppercase text-white hover:bg-neutral-800 hover:text-white"
+                    onClick={() => {
+                      setDraftCrop(curCrop)
+                      setCropMode(true)
+                    }}
+                  >
+                    <Crop className="me-1 h-4 w-4" /> {t('ds.cropBtn')}
+                  </Button>
+                  {curCrop && (
+                    <span className="bg-red-600 px-1.5 py-0.5 font-mono text-[10px] uppercase text-white">
+                      {t('ds.croppedBadge')}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )
           ) : (
             <div className="flex h-72 items-center justify-center">
               <p className="max-w-xs text-center font-mono text-xs uppercase leading-relaxed tracking-wide text-neutral-500">
